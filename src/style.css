@@ -285,6 +285,14 @@ h4 {
 h4 svg.lucide {
   width: 14px;
 }
+.filelist h4 {
+  padding: 6px 0 0;
+}
+.filelist .groupToggle {
+  justify-content: flex-start;
+  width: 100%;
+  padding: 7px 6px;
+}
 button.fileRow,
 .fnBox button {
   width: 100%;
@@ -432,7 +440,11 @@ button.fileRow,
   inset: 0;
   width: 100%;
   height: 100%;
-  cursor: crosshair;
+  touch-action: none;
+  cursor: grab;
+}
+.minimap canvas:active {
+  cursor: grabbing;
 }
 .minimap div {
   pointer-events: none;
@@ -442,6 +454,10 @@ button.fileRow,
   background: #8081ff18;
   border-block: 1px solid #888af360;
   min-height: 4px;
+}
+.minimap:hover div {
+  background: #8081ff30;
+  border-color: var(--accent);
 }
 footer {
   height: 30px;

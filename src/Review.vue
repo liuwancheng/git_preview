@@ -50,6 +50,7 @@ function theme() {
   editor.setTheme(props.dark ? 'preview-dark' : 'preview-light')
 }
 function release() {
+  stopDrag()
   ed.setModel(null)
   before?.dispose()
   after?.dispose()
@@ -122,13 +123,21 @@ function calculate() {
 }
 function updateLens() {
   if (!lens.value || !ed?.getModel()) return
-  const ranges = ed.getModifiedEditor().getVisibleRanges()
+  const pane = ed.getModifiedEditor()
+  const ranges = pane.getVisibleRanges()
   if (!ranges.length) return
   const a = ranges[0].startLineNumber,
     b = ranges[ranges.length - 1].endLineNumber
   const total = after.getLineCount()
-  lens.value.style.top = ((a - 1) / total) * 100 + '%'
-  lens.value.style.height = ((b - a + 1) / total) * 100 + '%'
+  if (useScrollScale()) {
+    lens.value.style.top =
+      (pane.getScrollTop() / pane.getScrollHeight()) * 100 + '%'
+    lens.value.style.height =
+      (pane.getLayoutInfo().height / pane.getScrollHeight()) * 100 + '%'
+  } else {
+    lens.value.style.top = ((a - 1) / total) * 100 + '%'
+    lens.value.style.height = ((b - a + 1) / total) * 100 + '%'
+  }
   if (changes.length && performance.now() > lockedUntil && !props.partial) {
     const mid = (a + b) / 2
     const current = changes[stats.active]?.modifiedStartLineNumber ?? 0
@@ -196,10 +205,18 @@ function draw() {
   }
   updateLens()
 }
-function seek(e: MouseEvent) {
-  const target =
-    Math.round((e.offsetY / map.value!.clientHeight) * after.getLineCount()) ||
-    1
+// Folded regions and deletion-only diffs have no continuous modified-line scale.
+function useScrollScale() {
+  return props.partial || after.getLineCount() === 1
+}
+function lineAt(fraction: number) {
+  return Math.min(
+    after.getLineCount(),
+    Math.floor(fraction * after.getLineCount()) + 1,
+  )
+}
+function seek(fraction: number) {
+  const target = lineAt(fraction)
   const i = changes.findIndex(
     (c) =>
       Math.abs(c.modifiedStartLineNumber - target) <
@@ -207,6 +224,55 @@ function seek(e: MouseEvent) {
   )
   if (i >= 0) jump(i)
   else ed.getModifiedEditor().revealLineInCenter(target, 1)
+}
+let drag:
+  { id: number; startY: number; offset: number; moved: boolean } | undefined
+function fractionAt(y: number) {
+  const rect = map.value!.getBoundingClientRect()
+  return Math.max(0, Math.min(1, (y - rect.top) / Math.max(1, rect.height)))
+}
+function scrollAt(fraction: number) {
+  const pane = ed.getModifiedEditor()
+  return useScrollScale()
+    ? fraction * pane.getScrollHeight()
+    : pane.getTopForLineNumber(lineAt(fraction))
+}
+function startDrag(e: PointerEvent) {
+  if (drag || e.button !== 0 || !e.isPrimary || !ed?.getModel()) return
+  const bounds = lens.value!.getBoundingClientRect()
+  const inside = e.clientY >= bounds.top && e.clientY <= bounds.bottom
+  const pane = ed.getModifiedEditor()
+  map.value!.setPointerCapture(e.pointerId)
+  drag = {
+    id: e.pointerId,
+    startY: e.clientY,
+    moved: false,
+    // Preserve the grab point instead of centering the viewport on each move.
+    offset: inside
+      ? scrollAt(fractionAt(e.clientY)) - pane.getScrollTop()
+      : pane.getLayoutInfo().height / 2,
+  }
+}
+function moveDrag(e: PointerEvent) {
+  if (!drag || e.pointerId !== drag.id) return
+  if (!drag.moved && Math.abs(e.clientY - drag.startY) < 3) return
+  drag.moved = true
+  const fraction = fractionAt(e.clientY)
+  const pane = ed.getModifiedEditor()
+  const top =
+    fraction <= 0
+      ? 0
+      : fraction >= 1
+        ? pane.getScrollHeight()
+        : scrollAt(fraction) - drag.offset
+  pane.setScrollTop(top, 1)
+}
+function stopDrag(e?: PointerEvent) {
+  if (!drag || (e && drag.id !== e.pointerId)) return
+  const { id, moved } = drag
+  drag = undefined
+  if (map.value?.hasPointerCapture(id)) map.value.releasePointerCapture(id)
+  if (!moved && e?.type === 'pointerup') seek(fractionAt(e.clientY))
 }
 onMounted(() => {
   for (const dark of [false, true]) {
@@ -289,7 +355,15 @@ onBeforeUnmount(() => {
   <div class="review">
     <div ref="host" class="monacoHost"></div>
     <div class="minimap">
-      <canvas ref="map" @click="seek"></canvas>
+      <canvas
+        ref="map"
+        title="拖动滚动代码，单击定位"
+        @pointerdown.prevent="startDrag"
+        @pointermove="moveDrag"
+        @pointerup="stopDrag"
+        @pointercancel="stopDrag"
+        @lostpointercapture="stopDrag"
+      ></canvas>
       <div ref="lens"></div>
     </div>
   </div>

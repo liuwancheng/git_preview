@@ -122,13 +122,18 @@ const visible = computed(() =>
       f.path.toLowerCase().includes(query.value.toLowerCase()),
   ),
 )
+const collapsed = ref<Partial<Record<Area, boolean>>>({})
 const groups = computed(() =>
-  Object.keys(areas)
-    .map((k) => ({
-      label: areas[k as Area],
-      items: visible.value.filter((f) => f.area === k),
+  (Object.keys(areas) as Area[])
+    .map((area) => ({
+      area,
+      label: areas[area],
+      items: visible.value.filter((f) => f.area === area),
     }))
     .filter((g) => g.items.length),
+)
+const expandedFiles = computed(() =>
+  groups.value.flatMap((g) => (collapsed.value[g.area] ? [] : g.items)),
 )
 const branches = computed(() =>
   [false, true].map((remote) => ({
@@ -197,7 +202,7 @@ function ensure(force = false) {
   const prev = selected.value
   const found = visible.value.find((f) => prev && key(f) === key(prev))
   if (!found) {
-    if (visible.value.length) select(visible.value[0])
+    if (visible.value.length) select(expandedFiles.value[0] ?? visible.value[0])
     else clear()
   } else if (
     force ||
@@ -218,6 +223,7 @@ async function open(pick: boolean) {
     if (r) {
       nav++
       reset()
+      if (r.root !== repo.value?.root) collapsed.value = {}
       repo.value = r
       tab.value = 'work'
       commit.value = undefined
@@ -336,13 +342,11 @@ function keys(e: KeyboardEvent) {
     refresh(true)
   }
 }
-function move(e: KeyboardEvent) {
+function move(e: KeyboardEvent, current: Change) {
   if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return
   e.preventDefault()
-  const i = visible.value.findIndex(
-    (f) => selected.value && key(f) === key(selected.value),
-  )
-  const f = visible.value[i + (e.key === 'ArrowDown' ? 1 : -1)]
+  const i = expandedFiles.value.findIndex((f) => key(f) === key(current))
+  const f = expandedFiles.value[i + (e.key === 'ArrowDown' ? 1 : -1)]
   if (f) {
     select(f)
     requestAnimationFrame(() =>
@@ -509,36 +513,51 @@ onBeforeUnmount(() => {
           >
             <X /></button
         ></label>
-        <div class="overflow filelist" @keydown="move">
-          <section v-for="g in groups" :key="g.label">
-            <h4><ChevronDown />{{ g.label }}　{{ g.items.length }}</h4>
-            <button
-              v-for="f in g.items"
-              :key="key(f)"
-              :title="
-                (f.old !== f.path ? f.old + ' → ' : '') +
-                f.path +
-                ' · ' +
-                labels[f.status]
-              "
-              @click="select(f)"
-              @dblclick="focused = true"
-              class="fileRow"
-              :class="{ active: selected && key(f) === key(selected) }"
-            >
-              <span
-                v-if="cpp.test(f.path)"
-                class="hex"
-                :class="{ purple: /\.h/i.test(f.path) }"
-                >{{ /\.h/i.test(f.path) ? 'h' : 'C++' }}</span><FileText
-                v-else
-              />
-              <span class="name" dir="auto">{{ filename(f.path) }}</span><code
-                class="end"
-                :data-code="f.status"
-                >{{ f.status }}</code
+        <div class="overflow filelist">
+          <section v-for="g in groups" :key="g.area">
+            <h4>
+              <button
+                class="groupToggle"
+                :aria-expanded="!collapsed[g.area]"
+                :aria-controls="'files-' + g.area"
+                @click="collapsed[g.area] = !collapsed[g.area]"
+                @keydown.left.prevent="collapsed[g.area] = true"
+                @keydown.right.prevent="collapsed[g.area] = false"
               >
-            </button>
+                <ChevronRight v-if="collapsed[g.area]" /><ChevronDown v-else />
+                {{ g.label }}　{{ g.items.length }}
+              </button>
+            </h4>
+            <div :id="'files-' + g.area" v-show="!collapsed[g.area]">
+              <button
+                v-for="f in g.items"
+                :key="key(f)"
+                :title="
+                  (f.old !== f.path ? f.old + ' → ' : '') +
+                  f.path +
+                  ' · ' +
+                  labels[f.status]
+                "
+                @click="select(f)"
+                @keydown="move($event, f)"
+                @dblclick="focused = true"
+                class="fileRow"
+                :class="{ active: selected && key(f) === key(selected) }"
+              >
+                <span
+                  v-if="cpp.test(f.path)"
+                  class="hex"
+                  :class="{ purple: /\.h/i.test(f.path) }"
+                  >{{ /\.h/i.test(f.path) ? 'h' : 'C++' }}</span><FileText
+                  v-else
+                />
+                <span class="name" dir="auto">{{ filename(f.path) }}</span><code
+                  class="end"
+                  :data-code="f.status"
+                  >{{ f.status }}</code
+                >
+              </button>
+            </div>
           </section>
           <p v-if="!visible.length">没有匹配文件</p>
         </div>
