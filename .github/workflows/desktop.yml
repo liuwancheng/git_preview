@@ -1,0 +1,71 @@
+name: Desktop build
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS Universal / Windows x64 / Ubuntu x64'
+        required: true
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - windows-2025
+          - ubuntu-24.04
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
+      - name: Prepare Rust
+        run: rustup default stable
+      - name: Install both macOS targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: npm ci
+      - name: Test Git integration on the selected host
+        run: npm test
+      - name: Build universal macOS application
+        if: runner.os == 'macOS'
+        run: |
+          npm run package:mac
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Git Preview.app"
+          plutil -lint "$app/Contents/Info.plist"
+          binary=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+          lipo "$app/Contents/MacOS/$binary" -verify_arch arm64 x86_64
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" GitPreview-Mac-universal.zip
+      - name: Build portable Windows application
+        if: runner.os == 'Windows'
+        run: |
+          npm run release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item src-tauri/target/release/git-preview.exe GitPreview.exe
+      - name: Build Debian package
+        if: runner.os == 'Linux'
+        run: npm run package:linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GitPreview-${{ runner.os }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            GitPreview-Mac-universal.zip
+            GitPreview.exe
+            src-tauri/target/release/bundle/deb/*.deb

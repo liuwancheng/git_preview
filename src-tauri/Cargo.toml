@@ -1,0 +1,24 @@
+[package]
+name = "git-preview"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+encoding_rs = "0.8"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = true
+codegen-units = 16
