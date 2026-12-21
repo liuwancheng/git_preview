@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -43,6 +44,7 @@ fn git(dir: &Path, args: &[&str]) -> Res<Vec<u8>> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         .env("GIT_PAGER", "cat")
         .stdin(Stdio::null())
         .output()
@@ -59,6 +61,88 @@ fn text(dir: &Path, args: &[&str]) -> Res<String> {
 }
 pub fn root(dir: &Path) -> Res<PathBuf> {
     Ok(text(dir, &["rev-parse", "--show-toplevel"])?.into())
+}
+// Only explicit refresh may access the network. Keep the user's FETCH_HEAD,
+// local branches, tags, working tree and index intact.
+pub fn fetch_remotes(dir: &Path) -> Res<Option<HashMap<String, String>>> {
+    let remotes = text(dir, &["remote"])?;
+    if remotes.is_empty() {
+        return Ok(None);
+    }
+    let mut failed = Vec::new();
+    let mut confirmed = HashMap::new();
+    for remote in remotes.lines() {
+        let mapping = text(
+            dir,
+            &["config", "--get-all", &format!("remote.{remote}.fetch")],
+        )
+        .unwrap_or_default();
+        let specs: Vec<_> = mapping.lines().collect();
+        if specs.is_empty()
+            || specs.iter().any(|s| {
+                !s.starts_with('^')
+                    && !s
+                        .split_once(':')
+                        .is_some_and(|(_, dest)| dest.starts_with("refs/remotes/"))
+            })
+        {
+            failed.push(format!("{remote} 的抓取配置不只写入远程跟踪分支，已跳过"));
+            continue;
+        }
+        let mut args = vec![
+            "fetch",
+            "--no-write-fetch-head",
+            "--no-prune",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "--",
+            remote,
+        ];
+        args.extend(specs);
+        // --verbose includes unchanged tips. A cached branch missing from the
+        // fetch result (e.g. deleted on the server) is never marked current.
+        let mut report = args.clone();
+        report.splice(1..1, ["--porcelain", "--verbose"]);
+        let result = text(dir, &report).or_else(|err| {
+            if err.contains("unknown option") && err.contains("porcelain") {
+                git(dir, &args).map(|_| String::new())
+            } else {
+                Err(err)
+            }
+        });
+        match result {
+            Ok(output) => {
+                for row in output.lines() {
+                    // Fast-forward updates have a space as their status flag.
+                    let mut fields = row.split_whitespace().rev();
+                    if let (Some(name), Some(hash)) = (fields.next(), fields.next()) {
+                        if name.starts_with("refs/remotes/") && valid(hash).is_ok() {
+                            confirmed.insert(name.to_string(), hash.to_string());
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                // Remote URLs in raw Git errors can contain credentials.
+                let reason = if err.contains("denied")
+                    || err.contains("Authentication")
+                    || err.contains("credentials")
+                {
+                    "请检查 Git 登录或 SSH 权限"
+                } else {
+                    "请检查网络和远端配置"
+                };
+                failed.push(format!("{remote} 获取失败，{reason}"));
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(Some(confirmed))
+    } else {
+        Err(failed.join("；"))
+    }
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Change {
@@ -82,6 +166,8 @@ pub struct Snapshot {
     root: String,
     branch: String,
     upstream: String,
+    upstream_ref: String,
+    upstream_id: String,
     ahead: u32,
     behind: u32,
     head: String,
@@ -95,6 +181,7 @@ pub fn status(dir: &Path) -> Res<Snapshot> {
             "--porcelain=v1",
             "-z",
             "--branch",
+            "--ahead-behind",
             "--untracked-files=all",
             "--ignore-submodules=dirty",
         ],
@@ -149,7 +236,15 @@ pub fn status(dir: &Path) -> Res<Snapshot> {
             item.stamp.push_str(&format!("{index:?}"));
         }
     }
-    let head = text(dir, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+    let mut revisions = vec!["rev-parse", "--revs-only", "HEAD"];
+    if !upstream.is_empty() && !counts.starts_with("gone") {
+        revisions.extend(["@{upstream}", "--symbolic-full-name", "@{upstream}"]);
+    }
+    let ids = text(dir, &revisions)
+        .or_else(|_| text(dir, &["rev-parse", "--verify", "HEAD"]))
+        .unwrap_or_default();
+    let mut lines = ids.lines();
+    let head = lines.next().unwrap_or_default().to_string();
     Ok(Snapshot {
         root: dir.to_string_lossy().into(),
         branch: branch
@@ -157,6 +252,8 @@ pub fn status(dir: &Path) -> Res<Snapshot> {
             .trim_start_matches("Initial commit on ")
             .into(),
         upstream: upstream.into(),
+        upstream_id: lines.next().unwrap_or_default().into(),
+        upstream_ref: lines.next().unwrap_or_default().into(),
         ahead: count("ahead "),
         behind: count("behind "),
         head,
@@ -172,14 +269,15 @@ pub struct Branch {
     current: bool,
     subject: String,
     date: String,
+    upstream: String,
 }
 pub fn branches(dir: &Path) -> Res<Vec<Branch>> {
-    let out=text(dir,&["for-each-ref","--sort=-committerdate","--format=%(refname)%00%(refname:short)%00%(objectname)%00%(HEAD)%00%(subject)%00%(committerdate:short)%00%(symref)","refs/heads","refs/remotes"])?;
+    let out=text(dir,&["for-each-ref","--sort=-committerdate","--format=%(refname)%00%(refname:short)%00%(objectname)%00%(HEAD)%00%(subject)%00%(committerdate:short)%00%(symref)%00%(upstream:short)","refs/heads","refs/remotes"])?;
     Ok(out
         .lines()
         .filter_map(|s| {
             let v: Vec<_> = s.split('\0').collect();
-            if v.len() != 7 || !v[6].is_empty() {
+            if v.len() != 8 || !v[6].is_empty() {
                 return None;
             }
             Some(Branch {
@@ -189,6 +287,7 @@ pub fn branches(dir: &Path) -> Res<Vec<Branch>> {
                 current: v[3] == "*",
                 subject: v[4].into(),
                 date: v[5].into(),
+                upstream: v[7].into(),
             })
         })
         .collect())
@@ -206,25 +305,43 @@ pub struct Commit {
     author: String,
     date: String,
     subject: String,
+    side: &'static str,
 }
-pub fn history(dir: &Path, id: &str, offset: u32) -> Res<Vec<Commit>> {
+pub fn history(dir: &Path, id: &str, upstream: &str, offset: u32) -> Res<Vec<Commit>> {
     if id.is_empty() {
         return Ok(vec![]);
     }
     valid(id)?;
-    let out = text(
-        dir,
-        &[
-            "log",
-            "-n",
-            "80",
-            &format!("--skip={offset}"),
-            "--format=%H%x00%an%x00%ad%x00%s",
-            "--date=format-local:%Y-%m-%d %H:%M",
-            id,
-            "--",
-        ],
-    )?;
+    let skip = format!("--skip={offset}");
+    let mut args = vec![
+        "log",
+        "--date-order",
+        "-n",
+        "80",
+        &skip,
+        "--format=%H%x00%an%x00%ad%x00%s",
+        "--date=format-local:%Y-%m-%d %H:%M",
+        id,
+    ];
+    let mut sides = HashMap::new();
+    if !upstream.is_empty() && upstream != id {
+        valid(upstream)?;
+        args.push(upstream);
+        let delta = text(
+            dir,
+            &["rev-list", "--left-right", &format!("{id}...{upstream}")],
+        )?;
+        for row in delta.lines() {
+            if let Some(hash) = row.strip_prefix('<') {
+                sides.insert(hash.to_owned(), "local");
+            }
+            if let Some(hash) = row.strip_prefix('>') {
+                sides.insert(hash.to_owned(), "remote");
+            }
+        }
+    }
+    args.push("--");
+    let out = text(dir, &args)?;
     Ok(out
         .lines()
         .filter_map(|s| {
@@ -237,6 +354,7 @@ pub fn history(dir: &Path, id: &str, offset: u32) -> Res<Vec<Commit>> {
                 author: v[1].into(),
                 date: v[2].into(),
                 subject: v[3].into(),
+                side: sides.get(v[0]).copied().unwrap_or(""),
             })
         })
         .collect())

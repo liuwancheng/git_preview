@@ -1,6 +1,97 @@
 use super::*;
 
 #[test]
+fn fetch_updates_only_tracking_refs_and_combines_history() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../.local/tests")
+        .join(format!(
+            "fetch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    let remote = base.join("server");
+    let local = base.join("local");
+    fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "-b", "main"]).unwrap();
+    assert!(fetch_remotes(&remote).unwrap().is_none());
+    let commit = |dir: &Path, msg: &str| {
+        fs::write(dir.join("a.cpp"), msg).unwrap();
+        git(dir, &["add", "a.cpp"]).unwrap();
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                msg,
+            ],
+        )
+        .unwrap();
+        text(dir, &["rev-parse", "HEAD"]).unwrap()
+    };
+    let shared = commit(&remote, "shared");
+    git(&base, &["clone", "server", "local"]).unwrap();
+    let same = status(&local).unwrap();
+    assert_eq!(same.upstream_id, shared);
+    assert_eq!(same.upstream_ref, "refs/remotes/origin/main");
+    let refs = fetch_remotes(&local).unwrap().unwrap();
+    // Older Git without fetch --porcelain returns no confirmation.
+    let reports_refs = !refs.is_empty();
+    if reports_refs {
+        assert_eq!(refs.get(&same.upstream_ref), Some(&shared));
+    }
+    let head = commit(&local, "local");
+    fs::write(local.join("a.cpp"), "staged").unwrap();
+    git(&local, &["add", "a.cpp"]).unwrap();
+    fs::write(local.join("a.cpp"), "working").unwrap();
+    fs::write(local.join(".git/FETCH_HEAD"), "previous").unwrap();
+    let tip = commit(&remote, "remote");
+    let tip_id = || {
+        branches(&local)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == "origin/main")
+            .unwrap()
+            .id
+    };
+    assert_eq!(status(&local).unwrap().behind, 0);
+    assert_eq!(tip_id(), shared);
+    let refs = fetch_remotes(&local).unwrap().unwrap();
+    let snapshot = status(&local).unwrap();
+    assert_eq!(snapshot.upstream_id, tip);
+    if reports_refs {
+        assert_eq!(refs.get(&snapshot.upstream_ref), Some(&tip));
+    }
+    assert_eq!((snapshot.ahead, snapshot.behind), (1, 1));
+    assert_eq!(snapshot.head, head);
+    assert_eq!(tip_id(), tip);
+    assert_eq!(text(&local, &["show", ":a.cpp"]).unwrap(), "staged");
+    assert_eq!(fs::read_to_string(local.join("a.cpp")).unwrap(), "working");
+    assert_eq!(
+        fs::read_to_string(local.join(".git/FETCH_HEAD")).unwrap(),
+        "previous"
+    );
+    let rows = history(&local, &head, &tip, 0).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (id, side) in [(&head, "local"), (&tip, "remote"), (&shared, "")] {
+        assert_eq!(rows.iter().find(|row| &row.id == id).unwrap().side, side);
+    }
+    assert_eq!(history(&local, &head, &tip, 2).unwrap()[0].id, shared);
+    let f = revision(&local, &tip).unwrap().remove(0);
+    assert_eq!(contents(&local, f, &tip).unwrap().after.content, "remote");
+    git(&local, &["remote", "set-url", "origin", "../offline"]).unwrap();
+    assert!(fetch_remotes(&local).is_err());
+    assert_eq!(tip_id(), tip);
+}
+
+#[test]
 fn encodings_and_boundaries() {
     assert_eq!(decode(&[0xef, 0xbb, 0xbf, 65]).unwrap().content, "A");
     assert_eq!(decode(&[0xd6, 0xd0, 0xce, 0xc4]).unwrap().content, "中文");
@@ -97,7 +188,7 @@ fn staged_worktree_and_history() {
     assert_eq!(work.before.content, staged.after.content);
     assert_eq!(staged.before.content, "int a = 1;\n");
     assert_eq!(area("new").after.content, "// new");
-    let id = &history(&dir, &snap.head, 0).unwrap()[0].id;
+    let id = &history(&dir, &snap.head, "", 0).unwrap()[0].id;
     let root = revision(&dir, id).unwrap();
     assert_eq!(
         contents(&dir, root[0].clone(), id).unwrap().counts,

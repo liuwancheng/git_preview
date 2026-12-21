@@ -7,6 +7,8 @@ export type Change = {
   stamp: string
 }
 export type Snapshot = {
+  upstream_id: string
+  upstream_ref: string
   root: string
   branch: string
   upstream: string
@@ -16,6 +18,7 @@ export type Snapshot = {
   files: Change[]
 }
 export type Branch = {
+  upstream: string
   name: string
   id: string
   remote: boolean
@@ -24,6 +27,7 @@ export type Branch = {
   date: string
 }
 export type Commit = {
+  side: 'local' | 'remote' | ''
   id: string
   subject: string
   date: string

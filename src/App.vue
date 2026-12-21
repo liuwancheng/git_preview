@@ -21,6 +21,10 @@ import {
   ChevronDown,
   ArrowUp,
   ArrowDown,
+  CircleCheck,
+  GitFork,
+  CircleHelp,
+  CircleAlert,
   ChevronRight,
   Maximize2,
   Minimize2,
@@ -50,20 +54,78 @@ import {
   type Area,
 } from './types'
 import logo from '../docs/design/logo.svg'
+import RepoMenu from './RepoMenu.vue'
 const mac = /Mac/i.test(navigator.platform)
 const primaryKey = mac ? '⌘' : 'Ctrl+'
 const Review = defineAsyncComponent(() => import('./Review.vue'))
 const repo = ref<Snapshot>(),
   busy = ref(false),
+  syncing = ref(false),
+  syncStatus = ref(''),
+  syncWarning = ref(''),
   error = ref(''),
   problem = ref(''),
   loading = ref(false)
+const checked = ref<{ tips: Record<string, string>; time: string }>()
+const checkFailed = ref(false)
+const syncBadge = computed(() => {
+  const r = repo.value
+  if (!r) return
+  const unknown = (label: string) => ({
+    label,
+    icon: CircleHelp,
+    tone: 'neutral',
+    note: '',
+  })
+  if (syncing.value) return { ...unknown('正在检查远端'), icon: RefreshCw }
+  if (checkFailed.value)
+    return {
+      ...unknown('检查失败，点击重试'),
+      icon: CircleAlert,
+      tone: 'warning',
+    }
+  if (!r.head) return unknown('尚无提交')
+  if (!r.upstream) return unknown('未设置上游')
+  if (!r.upstream_id) return unknown('上游分支不可用')
+  if (!r.upstream_ref.startsWith('refs/remotes/'))
+    return unknown('上游是本地分支')
+  const verified = checked.value?.tips[r.upstream_ref] === r.upstream_id
+  const note = verified ? checked.value!.time : '缓存'
+  if (r.head === r.upstream_id) {
+    if (!verified)
+      return unknown(checked.value ? '远端未确认' : '与缓存一致，点击检查')
+    return { label: '已与远端同步', icon: CircleCheck, tone: 'ok', note }
+  }
+  if (r.ahead && r.behind)
+    return {
+      label: `已分叉 ↑${r.ahead} ↓${r.behind}`,
+      icon: GitFork,
+      tone: 'warning',
+      note,
+    }
+  if (r.behind)
+    return {
+      label: `落后远端 ${r.behind} 个提交`,
+      icon: ArrowDown,
+      tone: 'warning',
+      note,
+    }
+  if (r.ahead)
+    return {
+      label: `领先远端 ${r.ahead} 个提交`,
+      icon: ArrowUp,
+      tone: 'ahead',
+      note,
+    }
+  return unknown('待重新检查')
+})
 const tab = ref<'work' | 'branch' | 'history'>('work'),
   list = ref<Branch[]>([]),
   commits = ref<Commit[]>([]),
   commit = ref<Commit>(),
   revFiles = ref<Change[]>([])
 const branch = ref<Branch>(),
+  upstream = ref<Branch>(),
   branchQuery = ref(''),
   more = ref(false),
   query = ref(''),
@@ -83,7 +145,6 @@ const dark = ref(
     : matchMedia('(prefers-color-scheme: dark)').matches,
 )
 watch(dark, (v) => (localStorage.mode = v ? 'dark' : 'light'))
-watch(split, (v) => (localStorage.layout = v ? 'split' : 'unified'))
 const areas: Record<Area, string> = {
   conflict: '冲突',
   work: '未暂存',
@@ -212,23 +273,78 @@ function ensure(force = false) {
     select(found, true)
 }
 watch([query, filter], () => {
-  if (tab.value !== 'branch') ensure()
+  if (!busy.value && tab.value !== 'branch') ensure()
 })
-async function open(pick: boolean) {
-  if (busy.value) return
+const cacheWarning = ref('')
+const view = computed(() => ({
+  tab: tab.value,
+  branch: branch.value?.name ?? '',
+  remote: branch.value?.remote ?? false,
+  commit: commit.value?.id ?? '',
+  offset: Math.max(
+    0,
+    commits.value.findIndex((c) => c.id === commit.value?.id),
+  ),
+  file: selected.value ? key(selected.value) : '',
+  filter: filter.value,
+  split: split.value,
+  partial: partial.value,
+  ignore: ignore.value,
+}))
+type View = typeof view.value
+let writes = Promise.resolve()
+watch([view, busy], ([state, opening]) => {
+  const root = repo.value?.root
+  if (!root || opening || (state.tab === 'history' && !state.commit)) return
+  writes = writes
+    .then(() =>
+      invoke<void>('repositories', { action: 'save', root, view: state }),
+    )
+    .catch((e) => {
+      cacheWarning.value = String(e)
+    })
+})
+function restoreFile(saved?: View) {
+  if (saved && ['.cpp', '.h'].includes(saved.filter))
+    filter.value = saved.filter
+  if (!visible.value.length) filter.value = '全部'
+  const found = saved && visible.value.find((f) => key(f) === saved.file)
+  if (found) void select(found)
+  else ensure()
+}
+async function open(pick: boolean, recentRoot?: string) {
+  if (busy.value || syncing.value) return
   busy.value = true
   error.value = ''
   try {
-    const r = await invoke<Snapshot | null>('open_repo', { pick })
+    await writes
+    const r = await invoke<
+      (Snapshot & { view?: View; cache_warning?: string }) | null
+    >('open_repo', { pick, recentRoot })
     if (r) {
-      nav++
-      reset()
-      if (r.root !== repo.value?.root) collapsed.value = {}
+      const saved = r.view
+      cacheWarning.value = r.cache_warning ?? ''
+      collapsed.value = {}
+      list.value = []
       repo.value = r
-      tab.value = 'work'
-      commit.value = undefined
-      branch.value = undefined
-      ensure()
+      syncStatus.value = syncWarning.value = ''
+      checked.value = undefined
+      checkFailed.value = false
+      split.value = saved?.split ?? localStorage.layout === 'split'
+      partial.value = saved?.partial ?? false
+      ignore.value = saved?.ignore ?? false
+      await navigate(
+        saved?.tab === 'history' || saved?.tab === 'branch'
+          ? saved.tab
+          : 'work',
+        undefined,
+        saved,
+      )
+      requestAnimationFrame(() => {
+        document
+          .querySelectorAll('.fileRow.active,.commit.active')
+          .forEach((el) => el.scrollIntoView({ block: 'nearest' }))
+      })
     }
   } catch (e) {
     error.value = String(e)
@@ -236,79 +352,168 @@ async function open(pick: boolean) {
     busy.value = false
   }
 }
-async function refresh(force = false) {
-  if (!repo.value || busy.value || pending) return
+// Polling and focus events only read local state.
+async function refreshLocal(force = false) {
+  if (!repo.value || busy.value || pending || syncing.value) return
   const version = nav
   pending = true
   try {
     const r = await invoke<Snapshot>('snapshot')
-    if (version !== nav || busy.value) return
-    const changed = r.head !== repo.value.head
+    if (version !== nav || busy.value || syncing.value) return
+    const changed = r.head !== repo.value.head || r.branch !== repo.value.branch
+    const tipsChanged =
+      changed ||
+      r.upstream_id !== repo.value.upstream_id ||
+      r.upstream !== repo.value.upstream
     repo.value = r
     error.value = ''
     if (tab.value === 'work') ensure(force || changed)
-    else if (force) await navigate(tab.value, branch.value)
+    else if (
+      tab.value === 'history' &&
+      tipsChanged &&
+      (!branch.value || branch.value.current)
+    )
+      await navigate('history', branch.value)
   } catch (e) {
-    error.value = String(e)
+    if (version === nav) error.value = String(e)
   } finally {
     pending = false
   }
 }
-async function navigate(to: typeof tab.value, b?: Branch) {
+async function refreshRemote() {
+  if (!repo.value || busy.value || syncing.value) return
+  syncing.value = true
+  checked.value = undefined
+  checkFailed.value = false
+  syncWarning.value = syncStatus.value = error.value = ''
+  try {
+    try {
+      const tips = await invoke<Record<string, string> | null>('fetch_remotes')
+      if (tips) {
+        const time = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        checked.value = { tips, time }
+        syncStatus.value = '上次检查远端 · ' + time
+      } else syncStatus.value = '未配置远端，已刷新本地'
+    } catch (e) {
+      checkFailed.value = true
+      syncWarning.value = String(e) + '。当前显示本机已有记录。'
+    }
+    repo.value = await invoke<Snapshot>('snapshot')
+    if (tab.value === 'work') ensure(true)
+    else await navigate(tab.value, branch.value)
+  } catch (e) {
+    checkFailed.value = true
+    error.value = String(e)
+  } finally {
+    syncing.value = false
+  }
+}
+async function navigate(to: typeof tab.value, b?: Branch, saved?: View) {
   const version = ++nav
   tab.value = to
   reset()
   branch.value = b
+  upstream.value = undefined
   commit.value = undefined
   revFiles.value = []
   commits.value = []
+  more.value = false
+  fetching.value = false
   error.value = ''
   branchQuery.value = ''
   try {
     if (to === 'work') {
-      ensure()
-      void refresh(true)
+      restoreFile(saved)
+      void refreshLocal(true)
     }
     if (to === 'branch') {
       const rows = await invoke<Branch[]>('branches')
       if (version === nav) list.value = rows
     }
-    if (to === 'history') await loadMore(true)
+    if (to === 'history') {
+      fetching.value = true
+      const refs = await invoke<Branch[]>('branches')
+      if (version !== nav) return
+      // A branch may have moved since the user opened it. Resolve it once
+      // per refresh and keep both IDs fixed across paginated requests.
+      const target =
+        b ??
+        (saved?.branch
+          ? { name: saved.branch, remote: saved.remote }
+          : undefined)
+      const match =
+        target &&
+        refs.find(
+          (row) => row.name === target.name && row.remote === target.remote,
+        )
+      if (b && !match) throw new Error('该分支已不存在，请重新选择分支')
+      branch.value = match
+      const active = match ?? refs.find((row) => row.current)
+      historyHead.value = active?.id ?? repo.value!.head
+      upstream.value = active?.upstream
+        ? refs.find((row) => row.name === active.upstream && row.remote)
+        : undefined
+      await loadMore(true, saved)
+    }
   } catch (e) {
-    if (nav === version) error.value = String(e)
+    if (nav === version) {
+      fetching.value = false
+      error.value = String(e)
+    }
   }
 }
+const historyHead = ref('')
+const historyVerified = computed(() => {
+  const tip = branch.value?.remote ? branch.value : upstream.value
+  return (
+    !!tip &&
+    !checkFailed.value &&
+    checked.value?.tips['refs/remotes/' + tip.name] === tip.id
+  )
+})
 const fetching = ref(false)
-async function loadMore(first = false) {
+async function loadMore(first = false, saved?: View) {
   const version = nav
   fetching.value = true
   try {
-    const rows = await invoke<Commit[]>('history', {
-      id: branch.value?.id ?? repo.value!.head,
-      offset: commits.value.length,
-    })
-    if (version !== nav) return
-    commits.value.push(...rows)
-    more.value = rows.length === 80
-    if (first && rows[0]) await showCommit(rows[0])
+    do {
+      const rows = await invoke<Commit[]>('history', {
+        id: historyHead.value,
+        upstream: upstream.value?.id ?? '',
+        offset: commits.value.length,
+      })
+      if (version !== nav) return
+      commits.value.push(...rows)
+      more.value = rows.length === 80
+    } while (
+      saved?.commit &&
+      more.value &&
+      commits.value.length <= saved.offset &&
+      !commits.value.some((c) => c.id === saved.commit)
+    )
+    if (first && commits.value.length) {
+      const target = commits.value.find((c) => c.id === saved?.commit)
+      await showCommit(target ?? commits.value[0], target ? saved : undefined)
+    }
   } catch (e) {
     if (nav === version) error.value = String(e)
   } finally {
-    fetching.value = false
+    if (version === nav) fetching.value = false
   }
 }
-async function showCommit(c: Commit) {
+async function showCommit(c: Commit, saved?: View) {
+  const version = nav
   reset()
   commit.value = c
   revFiles.value = []
   try {
     const rows = await invoke<Change[]>('revision', { id: c.id })
-    if (commit.value?.id === c.id) {
+    if (version === nav && commit.value?.id === c.id) {
       revFiles.value = rows
-      ensure()
+      restoreFile(saved)
     }
   } catch (e) {
-    error.value = String(e)
+    if (version === nav && commit.value?.id === c.id) error.value = String(e)
   }
 }
 function jump(step: number) {
@@ -339,7 +544,7 @@ function keys(e: KeyboardEvent) {
   }
   if (e.key === 'F5' || (mac && e.metaKey && e.key.toLowerCase() === 'r')) {
     e.preventDefault()
-    refresh(true)
+    if (!e.repeat) void refreshRemote()
   }
 }
 function move(e: KeyboardEvent, current: Change) {
@@ -355,12 +560,12 @@ function move(e: KeyboardEvent, current: Change) {
   }
 }
 const onfocus = () => {
-  if (tab.value === 'work') refresh(true)
+  refreshLocal(true)
 }
 onMounted(() => {
   open(false)
   timer = window.setInterval(() => {
-    if (!document.hidden && tab.value === 'work') refresh()
+    if (!document.hidden) refreshLocal()
   }, 5000)
   window.addEventListener('focus', onfocus)
   window.addEventListener('keydown', keys)
@@ -377,27 +582,47 @@ onBeforeUnmount(() => {
   <div class="shell" :class="{ dark }">
     <header>
       <img :src="logo" width="30" alt="" /><strong>Git Preview</strong><i />
-      <button
-        @click="open(true)"
-        :disabled="busy"
-        :title="repo?.root || '打开仓库 ' + primaryKey + 'O'"
-        class="repo"
-      >
-        <FolderOpen />{{ repo ? filename(repo.root) : '打开仓库'
-        }}<ChevronDown />
-      </button>
+      <RepoMenu
+        :current="repo?.root"
+        :disabled="busy || syncing"
+        :primary-key="primaryKey"
+        @pick="open(true)"
+        @choose="open(false, $event)"
+      />
       <template v-if="repo">
         <button
           class="accent branch"
+          :disabled="busy"
           @click="navigate('branch')"
           :title="repo.upstream || repo.branch"
         >
           <GitBranch /><span>{{ repo.branch }}</span>
         </button>
-        <small v-if="repo.upstream" :title="repo.upstream"
-          >↑ {{ repo.ahead }}　↓ {{ repo.behind }}</small
+        <button
+          v-if="syncBadge"
+          class="syncBadge"
+          :class="syncBadge.tone"
+          :disabled="busy || syncing"
+          @click="refreshRemote"
+          :title="
+            [
+              repo.branch + ' ' + repo.head.slice(0, 8),
+              repo.upstream &&
+                repo.upstream + ' ' + repo.upstream_id.slice(0, 8),
+              syncStatus,
+              '只比较提交，不含未提交的修改。点击检查远端。',
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          "
         >
-        <nav class="seg">
+          <component :is="syncBadge.icon" />
+          <span>{{ syncBadge.label }}</span>
+          <span class="checkTime" v-if="syncBadge.note">{{
+            syncBadge.note
+          }}</span>
+        </button>
+        <nav class="seg" :inert="busy">
           <button :class="{ on: tab === 'work' }" @click="navigate('work')">
             <Files />变更</button
           ><button
@@ -413,9 +638,12 @@ onBeforeUnmount(() => {
           </button>
         </nav>
         <button
-          class="icon"
-          :title="mac ? '刷新 ⌘R' : '刷新 F5'"
-          @click="refresh(true)"
+          class="icon refresh"
+          :disabled="syncing || busy"
+          :aria-busy="syncing"
+          aria-label="获取远端提交并刷新"
+          :title="'获取远端提交并刷新，不合并代码 ' + (mac ? '⌘R' : 'F5')"
+          @click="refreshRemote"
         >
           <RefreshCw />
         </button>
@@ -429,8 +657,14 @@ onBeforeUnmount(() => {
         <Sun v-if="dark" /><Moon v-else />
       </button>
     </header>
+    <div v-if="cacheWarning" class="alert" role="alert">
+      {{ cacheWarning }}<button @click="cacheWarning = ''"><X /></button>
+    </div>
     <div v-if="error" class="alert">
       {{ error }}<button @click="error = ''"><X /></button>
+    </div>
+    <div v-if="syncWarning" class="alert" role="alert">
+      {{ syncWarning }}<button @click="syncWarning = ''"><X /></button>
     </div>
     <main v-if="!repo" class="center welcome">
       <img :src="logo" width="66" alt="" />
@@ -440,7 +674,7 @@ onBeforeUnmount(() => {
         <FolderOpen />{{ busy ? '正在打开…' : '打开本地仓库' }}</button
       ><small>{{ primaryKey }}O　选择 Git 工作目录</small>
     </main>
-    <main v-else-if="tab === 'branch'" class="branches">
+    <main v-else-if="tab === 'branch'" class="branches" :inert="busy">
       <div class="branchInner">
         <div class="heading">
           <h2>分支</h2>
@@ -465,12 +699,15 @@ onBeforeUnmount(() => {
         </section>
       </div>
     </main>
-    <main v-else class="workspace">
+    <main v-else class="workspace" :inert="busy">
       <aside v-if="tab === 'history' && !focused" class="history">
         <button class="heading" @click="navigate('branch')">
           <ArrowLeft /><span>{{ branch?.name || repo.branch }}</span>
         </button>
-        <div class="overflow">
+        <div v-if="upstream" class="tracking" :title="upstream.name">
+          含远端 {{ upstream.name }}
+        </div>
+        <div class="overflow" :key="commits[0]?.id">
           <button
             v-for="c in commits"
             :key="c.id"
@@ -481,11 +718,41 @@ onBeforeUnmount(() => {
           >
             <b>{{ c.subject }}</b><small
               >{{ c.author }} · {{ c.date.slice(0, 10) }}</small
-            ><code>{{ c.id.slice(0, 8) }}</code></button
+            ><span class="commitInfo"
+              ><code>{{ c.id.slice(0, 8) }}</code>
+              <small
+                v-if="upstream && c.id === historyHead && c.id === upstream.id"
+                :class="historyVerified ? 'sameTip' : 'cachedTip'"
+                >{{
+                  historyVerified ? '本地与远端同步' : '本地与缓存一致'
+                }}</small
+              >
+              <small
+                v-else-if="c.id === historyHead && !branch?.remote"
+                class="outgoing"
+                >{{ c.id === repo.head ? '当前 HEAD' : '本地分支' }}</small
+              >
+              <small
+                v-else-if="
+                  c.id === upstream?.id ||
+                  (branch?.remote && c.id === historyHead)
+                "
+                class="incoming"
+                >{{ historyVerified ? '远端最新' : '远端缓存' }}</small
+              >
+              <small v-else-if="c.side === 'remote'" class="incoming"
+                >↓ 远端独有</small
+              >
+              <small v-else-if="c.side === 'local'" class="outgoing"
+                >↑ 本地独有</small
+              >
+            </span></button
           ><button v-if="more" :disabled="fetching" @click="loadMore()">
             加载更多
           </button>
-          <p v-if="!commits.length && !fetching">暂无提交</p>
+          <p v-if="!commits.length">
+            {{ fetching ? '正在读取历史…' : '暂无提交' }}
+          </p>
         </div>
       </aside>
       <aside v-show="!focused" class="sidebar">
@@ -686,8 +953,10 @@ onBeforeUnmount(() => {
       </div>
     </main>
     <footer>
-      <LockKeyhole />只读预览<template
-        v-if="repo && selected && tab !== 'branch'"
+      <LockKeyhole />只读预览<span aria-live="polite" class="syncStatus">{{
+        syncing ? '正在获取远端提交…' : syncStatus
+      }}</span
+      ><template v-if="repo && selected && tab !== 'branch'"
         ><i /><GitCompare />{{ bases[selected.area]
         }}<span v-if="commit">· {{ commit.id.slice(0, 8) }}</span
         ><span class="end">Ln {{ line }}</span

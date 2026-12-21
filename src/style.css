@@ -118,13 +118,37 @@ footer i {
   background: var(--line);
   margin: 0 7px;
 }
-header .repo {
-  max-width: 24vw;
-  font-weight: 600;
-  overflow: hidden;
-}
 header .branch {
   max-width: 22vw;
+  flex: 0 1 auto;
+  min-width: 64px;
+}
+.shell .syncBadge {
+  padding: 5px 9px;
+  gap: 6px;
+  color: var(--sub);
+  background: color-mix(in srgb, currentColor 10%, var(--paper));
+  font-weight: 600;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.shell .syncBadge.ok {
+  color: var(--green);
+}
+.shell .syncBadge.warning {
+  color: var(--orange);
+}
+.shell .syncBadge.ahead {
+  color: var(--accent);
+}
+.shell .syncBadge:hover {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.syncBadge .checkTime {
+  padding-left: 7px;
+  border-left: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 header .branch span,
 .name,
@@ -557,6 +581,60 @@ footer svg.lucide {
   color: var(--accent);
   font-weight: 600;
 }
+.history .tracking {
+  color: var(--sub);
+  font-size: 12px;
+  padding: 0 10px 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
+}
+.commitInfo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 20px;
+}
+.commitInfo .incoming,
+.commitInfo .sameTip,
+.commitInfo .cachedTip,
+.commitInfo .outgoing {
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 5px;
+  padding: 2px 5px;
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.commitInfo .sameTip {
+  color: var(--green);
+}
+.commitInfo .cachedTip {
+  color: var(--sub);
+}
+.commitInfo .outgoing {
+  color: var(--orange);
+}
+.syncStatus {
+  color: var(--accent);
+}
+.syncStatus:empty {
+  display: none;
+}
+.refresh[aria-busy='true'] svg {
+  animation: spinRefresh 1s linear infinite;
+}
+@keyframes spinRefresh {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .refresh[aria-busy='true'] svg {
+    animation: none;
+  }
+}
 .history .commit {
   width: 100%;
   flex-direction: column;
@@ -576,9 +654,6 @@ footer svg.lucide {
   }
   header .branch {
     max-width: 16vw;
-  }
-  header .repo {
-    max-width: 17vw;
   }
   .seg button {
     padding: 0 8px;
@@ -601,6 +676,9 @@ footer svg.lucide {
   }
 }
 @media (max-width: 940px) {
+  header strong {
+    display: none;
+  }
   header small,
   nav.seg svg,
   .history ~ article .tools > .icon {
